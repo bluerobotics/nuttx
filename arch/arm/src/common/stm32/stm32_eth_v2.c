@@ -1563,15 +1563,11 @@ static int stm32_transmit(struct stm32_ethmac_s *priv)
   ninfo("txhead: %p txtail: %p inflight: %d\n",
         priv->txhead, priv->txtail, priv->inflight);
 
-  /* If all TX descriptors are in-flight, then we have to disable receive
-   * interrupts too.  This is because receive events can trigger more un-
-   * stoppable transmit events.
+  /* Receive interrupts stay enabled when every TX descriptor is in flight.
+   * A reply to a received frame is dropped while the ring is full, so
+   * receiving cannot overrun it.  Disabling them instead lets a TX backlog
+   * lock out the acknowledgements that would clear it.
    */
-
-  if (priv->inflight >= CONFIG_STM32_ETH_NTXDESC)
-    {
-      stm32_disableint(priv, ETH_DMACIER_RIE);
-    }
 
   UP_MB();
 
@@ -2089,14 +2085,11 @@ static int stm32_recvframe(struct stm32_ethmac_s *priv)
 
   /* Scan descriptors owned by the CPU.  Scan until:
    *
-   *   1) We find a descriptor still owned by the DMA,
-   *   2) We have examined all of the RX descriptors, or
-   *   3) All of the TX descriptors are in flight.
+   *   1) We find a descriptor still owned by the DMA, or
+   *   2) We have examined all of the RX descriptors.
    *
-   * This last case is obscure.  It is due to that fact that each packet
-   * that we receive can generate an unstoppable transmission.  So we have
-   * to stop receiving when we can not longer transmit.  In this case, the
-   * transmit logic should also have disabled further RX interrupts.
+   * Receiving goes on while every TX descriptor is in flight:  a reply is
+   * dropped when the ring is full, so a received frame never needs one.
    */
 
   rxdesc = priv->rxhead;
@@ -2108,8 +2101,7 @@ static int stm32_recvframe(struct stm32_ethmac_s *priv)
 
   for (i = 0;
        (rxdesc->des3 & ETH_RDES3_WB_OWN) == 0 &&
-         i < CONFIG_STM32_ETH_NRXDESC &&
-         priv->inflight < CONFIG_STM32_ETH_NTXDESC;
+         i < CONFIG_STM32_ETH_NRXDESC;
        i++)
     {
       /* Check if this is a normal descriptor */
@@ -2665,13 +2657,6 @@ static void stm32_freeframe(struct stm32_ethmac_s *priv)
 
               priv->inflight--;
 
-              /* If all of the TX descriptors were in-flight,
-               * then RX interrupts may have been disabled...
-               * we can re-enable them now.
-               */
-
-              stm32_enableint(priv, ETH_DMACIER_RIE);
-
               /* If there are no more frames in-flight, then bail. */
 
               if (priv->inflight <= 0)
@@ -2734,6 +2719,14 @@ static void stm32_txdone(struct stm32_ethmac_s *priv)
 
   stm32_txtstamp_flush(priv);
 #endif
+
+  /* Receive what is waiting before sending more.  Frames left behind when
+   * there was no free buffer raise no further interrupt once the DMA has
+   * filled the ring and suspended, and receiving first keeps a TX backlog
+   * from crowding out the acknowledgements that would clear it.
+   */
+
+  stm32_receive(priv);
 
   /* If no further xmits are pending, then cancel the TX timeout */
 
@@ -2846,6 +2839,18 @@ static void stm32_interrupt_work(void *arg)
       /* Clear the pending abnormal summary interrupt */
 
       stm32_putreg(ETH_DMACSR_AIS, STM32_ETH_DMACSR);
+
+      /* The DMA ran out of RX descriptors and suspended.  Receive what it
+       * left, which gives the descriptors back and resumes it:  no receive
+       * interrupt may come for those frames.
+       */
+
+      if ((dmasr & ETH_DMACSR_RBU) != 0 &&
+          (dmasr & (ETH_DMACIER_CDEE | ETH_DMACSR_FBE |
+                    ETH_DMACSR_RPS | ETH_DMACSR_TPS)) == 0)
+        {
+          stm32_receive(priv);
+        }
 
       /* In case of any error that stops the DMA, reset the MAC. */
 
